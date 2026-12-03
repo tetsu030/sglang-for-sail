@@ -44,6 +44,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
     ElasticScaleUpdateReq,
+    FlushCacheReqInput,
     ProfileReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -53,6 +54,7 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.prefix_quota_router import PrefixQuotaRouter, feedback_address
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -221,6 +223,18 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
+        address = feedback_address(port_args.instance_id)
+        self.prefix_quota_router = None
+        if (
+            address is not None
+            and parallel.node_rank == 0
+            and self.launch_dp_size > 1
+            and self.max_dp_size == self.launch_dp_size
+            and not get_exec().moe.elastic_ep_backend
+            and get_disagg().disaggregation_mode == "null"
+            and self.load_balance_method == LoadBalanceMethod.ROUND_ROBIN
+        ):
+            self.prefix_quota_router = PrefixQuotaRouter(self.max_dp_size, address)
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
@@ -272,6 +286,8 @@ class DataParallelController:
                 sock_send(worker, obj)
 
     def send_control_message(self, obj):
+        if isinstance(obj, FlushCacheReqInput) and self.prefix_quota_router is not None:
+            self.prefix_quota_router.flush()
         for i in self._active_workers[:: self.control_message_step]:
             worker = self.workers[i]
             if worker is not None:
@@ -879,6 +895,21 @@ class DataParallelController:
         active = self._active_workers
         if not active:
             raise RuntimeError("No active DP workers are available for routing.")
+
+        if (
+            self.prefix_quota_router is not None
+            and isinstance(req, TokenizedGenerateReqInput)
+            and req.input_ids
+            and not getattr(req, "lora_id", None)
+            and not getattr(req, "extra_key", None)
+            and not getattr(req, "image_inputs", None)
+            and getattr(req, "input_embeds", None) is None
+        ):
+            healthy = [r for r in active if self.status[r] and self.workers[r] is not None]
+            if healthy:
+                rank = self.prefix_quota_router.choose(req, healthy)
+                sock_send(self.workers[rank], req)
+                return
 
         slot = active[self.round_robin_counter % len(active)]
         self.round_robin_counter = (self.round_robin_counter + 1) % len(active)

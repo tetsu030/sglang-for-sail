@@ -136,6 +136,7 @@ from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
 from sglang.srt.managers.mm_utils import wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
+from sglang.srt.managers.prefix_quota_router import FirstOutputNotifier, feedback_address
 from sglang.srt.managers.req_types import (
     get_request_return_hidden_states_mode,
 )
@@ -667,6 +668,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Init inter-process communication
         self.init_ipc_channels(port_args)
+        address = feedback_address(port_args.instance_id)
+        self.prefix_quota_notifier = FirstOutputNotifier(address) if address else None
 
         # Init running status
         self.init_running_status()
@@ -3113,6 +3116,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     or first_output_time
                 )
                 state.time_stats.set_last_time(ts=first_output_time)
+                if self.prefix_quota_notifier is not None:
+                    completion_tokens = getattr(recv_obj, "completion_tokens", None)
+                    self.prefix_quota_notifier.notify(
+                        rid, bool(completion_tokens and completion_tokens[i] > 0)
+                    )
 
             if state.finished:
                 span_attrs = (
