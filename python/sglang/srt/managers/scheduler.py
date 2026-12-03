@@ -23,6 +23,7 @@ import time
 from array import array
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import copy
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -273,6 +274,11 @@ from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
 )
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
+from sglang.srt.managers.scheduler_components.prefill_time_budget import (
+    PREFILL_BUDGET_FALLBACK,
+    PREFILL_BUDGET_UNLIMITED,
+    PrefillTimeBudget,
+)
 from sglang.srt.managers.scheduler_components.gc_freezer import GCFreezer
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
@@ -729,6 +735,7 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        self._init_ep_prefill_time_budget()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -4399,6 +4406,10 @@ class Scheduler(
         if running_batch.batch_size() < running_bs:
             running_batch.batch_is_full = False
 
+        # Every rank joins before any rank-local defer or empty-queue return.
+        if self.ep_prefill_budget_tensor is not None:
+            self._sync_ep_prefill_time_budget(running_batch)
+
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
@@ -4565,6 +4576,202 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _init_ep_prefill_time_budget(self) -> None:
+        self.ep_prefill_budget_tensor = None
+        mode = os.getenv("SGLANG_EXPERIMENTAL_EP_QUOTA_SYNC", "off")
+        if mode == "off":
+            return
+        config = os.getenv("SGLANG_EXPERIMENTAL_EP_PREFILL_COST")
+        if mode != "queue_scalar_min" or not config:
+            raise ValueError(
+                "EP Prefill requires queue_scalar_min and a Prefill cost model"
+            )
+        parallel = get_parallel()
+        if (
+            get_disagg().disaggregation_mode != "null"
+            or parallel.pp_size != 1
+            or parallel.attn_cp_size != 1
+            or not (parallel.tp_size == parallel.attn_dp_size == parallel.ep_size > 1)
+            or get_exec().moe.elastic_ep_backend
+            or not self.chunked_prefill_size
+            or self.is_mixed_chunk
+            or self.dllm_config is not None
+            or self.prefill_decode_interval
+        ):
+            raise ValueError(
+                "EP Prefill time budgeting requires fixed colocated DP=EP groups "
+                "and regular chunked Prefill"
+            )
+        quadratic, linear, reference_ns = map(float, config.split(","))
+        self.ep_prefill_cost = (quadratic, linear)
+        self.ep_prefill_row_cost_ns = float(
+            os.getenv("SGLANG_EXPERIMENTAL_EP_ROW_COST_NS", "0")
+        )
+        PrefillTimeBudget(quadratic, linear, reference_ns, self.ep_prefill_row_cost_ns)
+        self.ep_prefill_budget_tensor = torch.empty(1, dtype=torch.int64, device="cpu")
+        self.ep_prefill_budget_ns = PREFILL_BUDGET_UNLIMITED
+
+    def _sync_ep_prefill_time_budget(self, running_batch) -> None:
+        proposal = self._quote_ep_prefill_time(running_batch)
+        tensor = self.ep_prefill_budget_tensor
+        tensor.fill_(proposal)
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group
+        )
+        self.ep_prefill_budget_ns = tensor.item()
+        if self.profiler_manager.profile_in_progress:
+            logger.info(
+                "EP prefill budget next_forward=%d proposal_ns=%d budget_ns=%d",
+                self.forward_ct + 1,
+                proposal,
+                self.ep_prefill_budget_ns,
+            )
+
+    def _quote_ep_prefill_time(self, running_batch) -> int:
+        if (
+            self.policy.policy.value != "fcfs"
+            or self.prefill_delayer is not None
+            or self.min_free_slots_delayer is not None
+            or self.enable_priority_preemption
+            or self.enable_lora
+            or self.enable_hierarchical_cache
+            or self.enable_hicache_storage
+            or self.enable_lmcache
+            or self.enable_unified_cache_external_linker
+            or self.tree_cache.supports_mamba()
+            or self.enable_hisparse
+            or self.grammar_manager.has_waiting_grammars()
+            or (self.truncation_align_size or 0) > self.page_size
+        ):
+            return PREFILL_BUDGET_FALLBACK
+        continuation = self.chunked_req
+        if continuation is None and not self.waiting_queue:
+            return PREFILL_BUDGET_UNLIMITED
+        if continuation is None and running_batch.batch_is_full and not running_batch.is_empty():
+            # Actual admission may reopen the batch when SWA is enabled.
+            return PREFILL_BUDGET_FALLBACK
+
+        adder = self._make_prefill_adder(running_batch, self.chunked_prefill_size)
+        if adder.kv_shard_scratch_spec is not None or adder.mamba_chunk_grid > 1:
+            return PREFILL_BUDGET_FALLBACK
+        model = PrefillTimeBudget(*self.ep_prefill_cost, 1, self.ep_prefill_row_cost_ns)
+        cost = 0.0
+
+        def clone(req):
+            # Speculative bookkeeping is private to this preview.
+            preview = copy(req)
+            preview.kv = copy(req.kv)
+            return preview
+
+        def supported(req):
+            return not (
+                req.multimodal_inputs is not None
+                or req.session is not None
+                or req.beam_group is not None
+                or req.output_ids
+                or req.positional_embed_overrides is not None
+                or req.token_indices_to_pool is not None
+                or (
+                    req.sampling_params.ignore_eos
+                    and getattr(self.tree_cache, "disable", True)
+                )
+            )
+
+        if continuation is not None:
+            if not supported(continuation):
+                return PREFILL_BUDGET_FALLBACK
+            req = clone(continuation)
+            req.init_next_round_input()
+            unfinished = adder.add_chunked_req(req)
+            if not adder.can_run_list:
+                return PREFILL_BUDGET_UNLIMITED
+            cost += model.request_cost(req.prefix_len, req.extend_len)
+            if unfinished is not None:
+                return model.quote(cost)
+
+        # Hold each matched prefix until preview finishes so the same bytes
+        # cannot be counted as evictable in two candidate admissions.
+        with ExitStack() as pins:
+            for waiting in self.waiting_queue:
+                if not supported(waiting):
+                    return PREFILL_BUDGET_FALLBACK
+                limit = self.get_num_allocatable_reqs(
+                    len(running_batch.reqs),
+                    running_batch=running_batch,
+                    num_held_rows=sum(r.kv.holds_kv for r in adder.can_run_list),
+                    admitted_reqs=adder.can_run_list,
+                )
+                if adder.prefill_max_requests is not None:
+                    limit = min(limit, adder.prefill_max_requests)
+                if (
+                    len(adder.can_run_list) >= limit
+                    or adder.budget_state() != AddReqResult.CONTINUE
+                ):
+                    return model.quote(cost)
+                req = clone(waiting)
+                req.init_next_round_input(self.tree_cache, cow_mamba=False)
+                if req.needs_host_load_back():
+                    return PREFILL_BUDGET_FALLBACK
+                pins.enter_context(adder._lock_node(req.last_node))
+                total_tokens, state_slots = adder._prefill_charge(req)
+                if not adder.memory_budget.state_slots_fit(state_slots):
+                    return model.quote(cost)
+                admission = adder._select_prefill_admission(
+                    req,
+                    total_tokens=total_tokens,
+                    state_slots=state_slots,
+                    host_hit_length=0,
+                    window_host_hit_lengths={},
+                    truncation_align_size=self.truncation_align_size,
+                )
+                if isinstance(admission, AddReqResult):
+                    return model.quote(cost)
+                req.extend_end = admission.prefix_len + admission.extend_len
+                adder.can_run_list.append(req)
+                adder._charge_prefill_admission(req, admission, state_slots)
+                cost += model.request_cost(
+                    admission.prefix_len - admission.replay_len,
+                    admission.extend_len + admission.replay_len,
+                )
+                if admission.is_chunked:
+                    return model.quote(cost)
+
+        # A rank that finishes its entire queue cannot spend more this step.
+        return PREFILL_BUDGET_UNLIMITED
+
+    def _make_prefill_adder(
+        self, running_batch, chunked_prefill_size, prefill_delayer_single_pass=None
+    ):
+        running_bs = len(running_batch.reqs)
+        # Prefill policy
+        # Get BLOCK_M from the backend for tile-budget admission logic
+        attn_backend = self.tp_worker.model_runner.attn_backend
+        if hasattr(attn_backend, "extend_attention_block_m"):
+            prefill_tile_block_m = attn_backend.extend_attention_block_m
+        else:
+            prefill_tile_block_m = 64  # Fallback for non-Triton backends
+
+        return self.get_prefill_adder_class()(
+            self.page_size,
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            running_batch,
+            self.new_token_ratio_tracker.current,
+            self.max_prefill_tokens,
+            chunked_prefill_size,
+            running_bs if self.is_mixed_chunk else 0,
+            self.priority_scheduling_preemption_threshold,
+            max_prefill_bs=int(self.max_prefill_bs),
+            max_running_requests=self.max_running_requests,
+            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_delayer_single_pass=prefill_delayer_single_pass,
+            dllm_config=self.dllm_config,
+            waiting_queue_len=len(self.waiting_queue),
+            prefill_tile_block_m=prefill_tile_block_m,
+            request_retirer=self.request_retirer,
+            kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+        )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4656,34 +4863,19 @@ class Scheduler(
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
 
-        # Prefill policy
-        # Get BLOCK_M from the backend for tile-budget admission logic
-        attn_backend = self.tp_worker.model_runner.attn_backend
-        if hasattr(attn_backend, "extend_attention_block_m"):
-            prefill_tile_block_m = attn_backend.extend_attention_block_m
-        else:
-            prefill_tile_block_m = 64  # Fallback for non-Triton backends
-
-        adder = self.get_prefill_adder_class()(
-            self.page_size,
-            self.tree_cache,
-            self.token_to_kv_pool_allocator,
-            running_batch,
-            self.new_token_ratio_tracker.current,
-            self.max_prefill_tokens,
-            chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
-            self.priority_scheduling_preemption_threshold,
-            max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.max_running_requests,
-            prefill_max_requests=get_schedule().prefill_max_requests,
-            prefill_delayer_single_pass=prefill_delayer_single_pass,
-            dllm_config=self.dllm_config,
-            waiting_queue_len=len(self.waiting_queue),
-            prefill_tile_block_m=prefill_tile_block_m,
-            request_retirer=self.request_retirer,
-            kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+        adder = self._make_prefill_adder(
+            running_batch, chunked_prefill_size, prefill_delayer_single_pass
         )
+        if (
+            self.ep_prefill_budget_tensor is not None
+            and self.ep_prefill_budget_ns
+            not in (PREFILL_BUDGET_FALLBACK, PREFILL_BUDGET_UNLIMITED)
+        ):
+            adder.time_budget = PrefillTimeBudget(
+                *self.ep_prefill_cost,
+                self.ep_prefill_budget_ns,
+                row_cost_ns=self.ep_prefill_row_cost_ns,
+            )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
