@@ -57,6 +57,7 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.managers.scheduler_components.prefill_time_budget import PrefillTimeBudget
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -895,6 +896,7 @@ class PrefillAdder:
         request_retirer: Optional[RequestRetirer] = None,
         kv_awaiting_transfer: bool = False,
     ):
+        self.time_budget: Optional[PrefillTimeBudget] = None
         self.page_size = page_size
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
         # that grid costs the request every later donation, so keep it there.
@@ -1215,6 +1217,15 @@ class PrefillAdder:
         first with rounding slack unspent. An extend that ``reuses_kv`` rows it
         holds takes compute alone.
         """
+        if self.time_budget is not None:
+            computed_prefix = (
+                cached_tokens if is_chunked_continuation and cached_tokens is not None
+                else prefix_len
+            )
+            self.time_budget.charge(
+                computed_prefix - replay_len, extend_input_len + replay_len
+            )
+
         # TODO(lsyin): check this workaround logic, which only ensures the prefill will not out of memory, and may be too conservative
         raw_extend_input_len = extend_input_len
         rounded_extend_input_len = self.ceil_paged_tokens(extend_input_len)
@@ -1578,6 +1589,15 @@ class PrefillAdder:
             _rem_tokens = min(_rem_tokens, self.chunked_req_limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if self.time_budget is not None:
+            _rem_tokens = self.time_budget.limit(
+                req.prefix_len, _rem_tokens, cand_extend_input_len
+            )
+            if _rem_tokens < cand_extend_input_len:
+                end = (req.prefix_len + _rem_tokens) // self.page_size * self.page_size
+                _rem_tokens = end - req.prefix_len
+            if _rem_tokens <= 0:
+                return req
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
         prefix_tokens = 0
         if is_cp_sharded_padded():
@@ -2118,6 +2138,19 @@ class PrefillAdder:
             chunk_limit -= replay_len
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
+        if self.time_budget is not None and chunk_limit is not None:
+            timed_tokens = self.time_budget.limit(
+                prefix_len, chunk_limit, extend_len, replay_len
+            )
+            if timed_tokens < extend_len:
+                end = (prefix_len + timed_tokens) // self.page_size * self.page_size
+                timed_tokens = end - prefix_len
+            if timed_tokens <= 0:
+                return AddReqResult.OTHER
+            chunk_limit = min(chunk_limit, timed_tokens)
+            # The complete suffix can finish even when its last page is partial.
+            if timed_tokens == extend_len:
+                chunk_fit_tokens = extend_len
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
             extend_input_len=extend_len,
@@ -2226,6 +2259,12 @@ class PrefillAdder:
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
+        self._charge_prefill_admission(req, admission, state_slots)
+        self._account_prefill_cache_admission(req, admission.prefix_len)
+
+    def _charge_prefill_admission(
+        self, req: Req, admission: _PrefillAdmission, state_slots: int
+    ) -> None:
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
@@ -2257,7 +2296,6 @@ class PrefillAdder:
             ),
             admitted_chunk_limit=admission.chunk_limit,
         )
-        self._account_prefill_cache_admission(req, admission.prefix_len)
 
     def preempt_to_schedule(self, req: Req) -> bool:
         """
