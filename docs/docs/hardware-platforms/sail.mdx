@@ -81,3 +81,11 @@ python3 -m sglang.benchmark.serving \
   --random-input 128 \
   --random-output 128
 ```
+
+## Serving recipes
+
+Use a supported serving recipe to select compatible model and tokenizer assets.
+For disaggregated serving, use the matching prefill and decode presets from the
+same recipe. Configure the network and rendezvous settings for your deployment.
+
+Run the accuracy and performance checks defined by the matching model policy.
